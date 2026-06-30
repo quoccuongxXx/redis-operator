@@ -112,7 +112,7 @@ func generateRedisClusterInitContainerParams(cr *rcvb2.RedisCluster) initContain
 }
 
 // generateRedisClusterContainerParams generates Redis container information
-func generateRedisClusterContainerParams(ctx context.Context, cl kubernetes.Interface, cr *rcvb2.RedisCluster, securityContext *corev1.SecurityContext, readinessProbeDef *corev1.Probe, livenessProbeDef *corev1.Probe, role string, resources *corev1.ResourceRequirements) containerParameters {
+func generateRedisClusterContainerParams(ctx context.Context, cl kubernetes.Interface, cr *rcvb2.RedisCluster, securityContext *corev1.SecurityContext, readinessProbeDef *corev1.Probe, livenessProbeDef *corev1.Probe, role string, resources *corev1.ResourceRequirements) (containerParameters, error) {
 	trueProperty := true
 	falseProperty := false
 	containerProp := containerParameters{
@@ -145,31 +145,25 @@ func generateRedisClusterContainerParams(ctx context.Context, cl kubernetes.Inte
 			},
 		})
 
-		type ports struct {
-			announcePort    int
-			announceBusPort int
-		}
-		nps := map[string]ports{} // pod name to ports
+		// Iterate by replica index so the generated env vars keep a deterministic
+		// order. A map-based iteration would randomize the order on every reconcile,
+		// producing a spurious StatefulSet diff and an unnecessary rolling restart.
 		replicas := cr.Spec.GetReplicaCounts(role)
 		for i := 0; i < int(replicas); i++ {
-			svc, err := getService(ctx, cl, cr.Namespace, cr.Name+"-"+role+"-"+strconv.Itoa(i))
+			svcName := cr.Name + "-" + role + "-" + strconv.Itoa(i)
+			svc, err := getService(ctx, cl, cr.Namespace, svcName)
 			if err != nil {
-				log.FromContext(ctx).Error(err, "Cannot get service for Redis", "Setup.Type", role)
-			} else {
-				nps[svc.Name] = ports{
-					announcePort:    int(svc.Spec.Ports[0].NodePort),
-					announceBusPort: int(svc.Spec.Ports[1].NodePort),
-				}
+				log.FromContext(ctx).Error(err, "Cannot get NodePort service for Redis, requeueing", "Setup.Type", role, "Service", svcName)
+				return containerParameters{}, err
 			}
-		}
-		for name, np := range nps {
+			envSuffix := strings.ReplaceAll(svc.Name, "-", "_")
 			*envVars = append(*envVars, corev1.EnvVar{
-				Name:  "announce_port_" + strings.ReplaceAll(name, "-", "_"),
-				Value: strconv.Itoa(np.announcePort),
+				Name:  "announce_port_" + envSuffix,
+				Value: strconv.Itoa(int(svc.Spec.Ports[0].NodePort)),
 			})
 			*envVars = append(*envVars, corev1.EnvVar{
-				Name:  "announce_bus_port_" + strings.ReplaceAll(name, "-", "_"),
-				Value: strconv.Itoa(np.announceBusPort),
+				Name:  "announce_bus_port_" + envSuffix,
+				Value: strconv.Itoa(int(svc.Spec.Ports[1].NodePort)),
 			})
 		}
 		containerProp.EnvVars = envVars
@@ -218,7 +212,7 @@ func generateRedisClusterContainerParams(ctx context.Context, cl kubernetes.Inte
 		containerProp.ACLConfig = cr.Spec.ACL
 	}
 
-	return containerProp
+	return containerProp, nil
 }
 
 // CreateRedisLeader will create a leader redis setup
@@ -290,7 +284,12 @@ func (service RedisClusterSTS) CreateRedisClusterSetup(ctx context.Context, cr *
 	labels["cluster"] = cr.Name
 	annotations := generateStatefulSetsAnots(cr.ObjectMeta, cr.Spec.KubernetesConfig.IgnoreAnnotations)
 	objectMetaInfo := generateObjectMetaInformation(stateFulName, cr.Namespace, labels, annotations)
-	err := CreateOrUpdateStateFul(
+	containerParams, err := generateRedisClusterContainerParams(ctx, cl, cr, service.SecurityContext, service.ReadinessProbe, service.LivenessProbe, service.RedisStateFulType, service.Resources)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Cannot generate container params for Redis", "Setup.Type", service.RedisStateFulType)
+		return err
+	}
+	err = CreateOrUpdateStateFul(
 		ctx,
 		cl,
 		cr.GetNamespace(),
@@ -298,7 +297,7 @@ func (service RedisClusterSTS) CreateRedisClusterSetup(ctx context.Context, cr *
 		generateRedisClusterParams(ctx, cr, service.getReplicaCount(cr), service.ExternalConfig, service),
 		redisClusterAsOwner(cr),
 		generateRedisClusterInitContainerParams(cr),
-		generateRedisClusterContainerParams(ctx, cl, cr, service.SecurityContext, service.ReadinessProbe, service.LivenessProbe, service.RedisStateFulType, service.Resources),
+		containerParams,
 		cr.Spec.Sidecars,
 	)
 	if err != nil {
