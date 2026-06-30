@@ -1,5 +1,5 @@
 # Build the manager or agent binary
-FROM golang:1.23-alpine3.21 AS builder
+FROM golang:1.26-alpine AS builder
 ARG BUILDOS
 ARG BUILDPLATFORM
 ARG BUILDARCH
